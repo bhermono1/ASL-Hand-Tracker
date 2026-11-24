@@ -89,16 +89,58 @@ def hand_features(landmarks):
     index_middle_spread = (
         distance(landmarks[8], landmarks[12]) / hand_size if hand_size > 0 else 0
     )
+    # Spread across all four fingers: index tip to pinky tip.
+    # Small when fingers are bunched together (C), larger when spread.
+    outer_finger_spread = (
+        distance(landmarks[8], landmarks[20]) / hand_size if hand_size > 0 else 0
+    )
+    thumb_index_gap = (
+        distance(landmarks[4], landmarks[8]) / hand_size if hand_size > 0 else 0
+    )
+    # Angle of the index finger axis (MCP→tip). -90 = pointing straight up,
+    # near 0 or ±180 = pointing sideways (curled forward as in C).
+    idx_mcp, idx_tip = landmarks[5], landmarks[8]
+    index_finger_angle = math.degrees(
+        math.atan2(idx_tip.y - idx_mcp.y, idx_tip.x - idx_mcp.x)
+    )
+
+    # True when the thumb tip x sits between the index and middle fingertip x.
+    # Used for K, where the thumb wedges between the two raised fingers.
+    ix, mx, tx = landmarks[8].x, landmarks[12].x, landmarks[4].x
+    thumb_between_index_middle = min(ix, mx) < tx < max(ix, mx)
+
+    # Raw y values used for K and E comparisons.
+    thumb_tip_y = landmarks[4].y
+    index_mcp_y = landmarks[5].y
+    index_tip_y = landmarks[8].y
+
+    # Thumb tip x position relative to MCP knuckle pairs (used for T, N, M).
+    tx = landmarks[4].x
+    x5, x9, x13, x17 = (landmarks[5].x, landmarks[9].x,
+                         landmarks[13].x, landmarks[17].x)
+    thumb_at_index_middle = min(x5, x9)   < tx < max(x5, x9)
+    thumb_at_middle_ring  = min(x9, x13)  < tx < max(x9, x13)
+    thumb_at_ring_pinky   = min(x13, x17) < tx < max(x13, x17)
 
     return {
         "extended": extended,
         "thumb_angle": thumb_angle,
         "hand_angle": hand_angle,
         "index_middle_spread": index_middle_spread,
+        "outer_finger_spread": outer_finger_spread,
+        "thumb_index_gap": thumb_index_gap,
+        "index_finger_angle": index_finger_angle,
+        "thumb_between_index_middle": thumb_between_index_middle,
+        "thumb_tip_y": thumb_tip_y,
+        "index_mcp_y": index_mcp_y,
+        "index_tip_y": index_tip_y,
+        "thumb_at_index_middle": thumb_at_index_middle,
+        "thumb_at_middle_ring": thumb_at_middle_ring,
+        "thumb_at_ring_pinky": thumb_at_ring_pinky,
     }
 
 
-def detect_asl(features):
+def detect_asl(features, hand_label):
     """Return the detected ASL letter or None."""
     thumb, index, middle, ring, pinky = features["extended"]
     thumb_angle = features["thumb_angle"]
@@ -109,7 +151,11 @@ def detect_asl(features):
 
     # A: fist up, thumb pointing up alongside fist (not fully extended outward)
     if thumb and not index and not middle and not ring and not pinky:
-        if fist_pointing_up and -80 < thumb_angle < -60:
+        if hand_label == "Right":
+            thumb_up = -85 < thumb_angle < -60
+        else:
+            thumb_up = -105 < thumb_angle < -80
+        if fist_pointing_up and thumb_up:
             return "A"
 
     # B: four fingers straight up, thumb folded down
@@ -117,10 +163,90 @@ def detect_asl(features):
         if fist_pointing_up:
             return "B"
 
+    # C: fist up, fingers curled sideways (index angle near horizontal, not up),
+    # bunched together, with thumb forming the open gap of the C
+    finger_curled_sideways = not (-120 < features["index_finger_angle"] < -45)
+    if (fist_pointing_up
+            and finger_curled_sideways
+            and features["outer_finger_spread"] < 0.6
+            and features["thumb_index_gap"] > 0.5):
+        return "C"
+
+    # D: only index finger up, all others down
+    if not thumb and index and not middle and not ring and not pinky:
+        if fist_pointing_up:
+            return "D"
+
+    # T: fist, thumb tip between index and middle MCP knuckles
+    if not thumb and not index and not middle and not ring and not pinky:
+        if fist_pointing_up and features["thumb_at_index_middle"]:
+            return "T"
+
+    # N: fist, thumb tip between middle and ring MCP knuckles
+    if not thumb and not index and not middle and not ring and not pinky:
+        if fist_pointing_up and features["thumb_at_middle_ring"]:
+            return "N"
+
+    # M: fist, thumb tip between ring and pinky MCP knuckles
+    if not thumb and not index and not middle and not ring and not pinky:
+        if fist_pointing_up and features["thumb_at_ring_pinky"]:
+            return "M"
+
+    # S: fist, thumb wrapped over fingers — tip in the middle section,
+    # below the knuckles but above the curled fingertips.
+    if not thumb and not index and not middle and not ring and not pinky:
+        thumb_in_middle = (features["index_mcp_y"] < features["thumb_tip_y"]
+                           < features["index_tip_y"])
+        if fist_pointing_up and thumb_in_middle:
+            return "S"
+
+    # E: all fingers curled toward the camera (index angle pointing downward,
+    # not sideways as in C/O), thumb tucked just below the fingertips.
+    # Distinguished from M/N/T by the thumb being below — not between — fingers.
+    if not thumb and not index and not middle and not ring and not pinky:
+        fingers_curled_toward_camera = features["index_finger_angle"] > 20
+        thumb_below_fingertips = features["thumb_tip_y"] > features["index_tip_y"]
+        if fist_pointing_up and fingers_curled_toward_camera and thumb_below_fingertips:
+            return "E"
+
+    # F: only index finger up, all others down
+    if not thumb and not index and middle and ring and pinky:
+        if fist_pointing_up:
+            return "F"
+
+    # G: index and thumb extended, fingers pointing sideways in the frame
+    if thumb and index and not middle and not ring and not pinky:
+        index_pointing_sideways = (
+            abs(features["index_finger_angle"]) < 45
+            or abs(features["index_finger_angle"]) > 135
+        )
+        if index_pointing_sideways:
+            return "G"
+
+    # H: index and middle extended, pointing sideways in the frame
+    if not thumb and index and middle and not ring and not pinky:
+        index_pointing_sideways = (
+            abs(features["index_finger_angle"]) < 45
+            or abs(features["index_finger_angle"]) > 135
+        )
+        if index_pointing_sideways:
+            return "H"
+
     # I: only pinky up, all others down
     if not thumb and not index and not middle and not ring and pinky:
         if fist_pointing_up:
             return "I"
+
+    # K: like V but thumb also up and wedged between index and middle.
+    # Thumb tip must be above the index MCP (landmark 5) so a low thumb
+    # (below the knuckle line) still reads as V.
+    if thumb and index and middle and not ring and not pinky:
+        thumb_tip_above_index_base = features["thumb_tip_y"] < features["index_mcp_y"]
+        if (fist_pointing_up
+                and spread >= 0.4
+                and features["thumb_between_index_middle"]
+                and thumb_tip_above_index_base):
+            return "K"
 
     # L: index up, thumb extended horizontally, others curled
     if thumb and index and not middle and not ring and not pinky:
@@ -129,6 +255,13 @@ def detect_asl(features):
         )
         if fist_pointing_up and thumb_is_horizontal:
             return "L"
+
+    # O: same as C but thumb and fingers close together, closing the circle
+    if (fist_pointing_up
+            and finger_curled_sideways
+            and features["outer_finger_spread"] < 0.6
+            and features["thumb_index_gap"] < 0.3):
+        return "O"
 
     # U: index + middle up close together (fingers touching), others down
     if not thumb and index and middle and not ring and not pinky:
@@ -185,8 +318,8 @@ def draw_hand(frame, landmarks, label):
     features = hand_features(landmarks)
     extended = features["extended"]
     up = [name for name, is_up in zip(FINGER_NAMES, extended) if is_up]
-    letter = detect_asl(features)
-    text = f"{label}: {sum(extended)} up  {' '.join(up)}  thumb={features['thumb_angle']:.0f} hand={features['hand_angle']:.0f}"
+    letter = detect_asl(features, label)
+    text = f"{label}: {sum(extended)} up  {' '.join(up)}  thumb={features['thumb_angle']:.0f} hand={features['hand_angle']:.0f} spread={features['outer_finger_spread']:.2f} idx={features['index_finger_angle']:.0f}"
 
     # Put the label just above the wrist
     wx, wy = points[0]
@@ -200,6 +333,8 @@ def draw_hand(frame, landmarks, label):
                     cv2.FONT_HERSHEY_SIMPLEX, 2.5, (0, 0, 0), 8)
         cv2.putText(frame, letter, (max(wx - 100, 10), min(wy + 80, h - 10)),
                     cv2.FONT_HERSHEY_SIMPLEX, 2.5, (0, 200, 255), 3)
+
+    return letter
 
 
 def main():
@@ -230,6 +365,13 @@ def main():
     fps_time = time.monotonic()
     fps = 0.0
 
+    # Letter buffer state
+    HOLD_THRESHOLD = 20   # frames a sign must be held before it's committed
+    letter_buffer = ""
+    pending_letter = None
+    hold_frames = 0
+    committed = False     # True after committing; requires a gap before next commit
+
     with vision.HandLandmarker.create_from_options(options) as landmarker:
         while True:
             ok, frame = cap.read()
@@ -252,20 +394,47 @@ def main():
 
             result = landmarker.detect_for_video(mp_image, timestamp)
 
+            current_letter = None
             for landmarks, handedness in zip(result.hand_landmarks, result.handedness):
                 label = handedness[0].category_name  # "Left" or "Right"
-                draw_hand(frame, landmarks, label)
+                detected = draw_hand(frame, landmarks, label)
+                if detected:
+                    current_letter = detected
 
-            # Frames-per-second counter, smoothed
+            # Debounce: commit a letter only after it has been held for
+            # HOLD_THRESHOLD frames, then require a gap (None) before the
+            # next letter can be committed.
+            if current_letter == pending_letter and current_letter is not None:
+                hold_frames += 1
+                if hold_frames >= HOLD_THRESHOLD and not committed:
+                    letter_buffer += current_letter
+                    committed = True
+            else:
+                pending_letter = current_letter
+                hold_frames = 0
+                if current_letter is None:
+                    committed = False
+
+            # Letter buffer box at the top
+            h, w = frame.shape[:2]
+            cv2.rectangle(frame, (0, 0), (w, 55), (30, 30, 30), -1)
+            display_text = letter_buffer[-50:] if len(letter_buffer) > 50 else letter_buffer
+            cv2.putText(frame, display_text, (10, 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 2)
+
+            # Frames-per-second counter (shifted below the buffer box)
             now = time.monotonic()
             fps = 0.9 * fps + 0.1 * (1.0 / max(now - fps_time, 1e-6))
             fps_time = now
-            cv2.putText(frame, f"FPS: {fps:.0f}", (10, 30),
+            cv2.putText(frame, f"FPS: {fps:.0f}", (10, 80),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
 
-            cv2.imshow("Hand Tracker (press q to quit)", frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            cv2.imshow("Hand Tracker (q=quit  backspace=delete)", frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
                 break
+            elif key == 8:  # backspace
+                letter_buffer = letter_buffer[:-1]
 
     cap.release()
     cv2.destroyAllWindows()
