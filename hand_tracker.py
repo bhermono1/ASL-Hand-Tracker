@@ -109,18 +109,59 @@ def hand_features(landmarks):
     ix, mx, tx = landmarks[8].x, landmarks[12].x, landmarks[4].x
     thumb_between_index_middle = min(ix, mx) < tx < max(ix, mx)
 
+    # R: index and middle fingers are crossed. Detected when the left-right
+    # order of the two fingertips is reversed relative to their MCPs.
+    # Multiply the two signed differences — negative means order flipped.
+    index_middle_crossed = (
+        (landmarks[8].x - landmarks[12].x) * (landmarks[5].x - landmarks[9].x) < 0
+    )
+
     # Raw y values used for K and E comparisons.
     thumb_tip_y = landmarks[4].y
     index_mcp_y = landmarks[5].y
     index_tip_y = landmarks[8].y
 
     # Thumb tip x position relative to MCP knuckle pairs (used for T, N, M).
+    # Uses closest-gap-center so the three regions are mutually exclusive:
+    # whichever adjacent MCP midpoint the thumb tip is nearest to wins.
     tx = landmarks[4].x
     x5, x9, x13, x17 = (landmarks[5].x, landmarks[9].x,
                          landmarks[13].x, landmarks[17].x)
-    thumb_at_index_middle = min(x5, x9)   < tx < max(x5, x9)
-    thumb_at_middle_ring  = min(x9, x13)  < tx < max(x9, x13)
-    thumb_at_ring_pinky   = min(x13, x17) < tx < max(x13, x17)
+    gap_centers = {
+        "index_middle": (x5  + x9)  / 2,
+        "middle_ring":  (x9  + x13) / 2,
+        "ring_pinky":   (x13 + x17) / 2,
+    }
+    closest_gap = min(gap_centers, key=lambda g: abs(tx - gap_centers[g]))
+    thumb_at_index_middle = closest_gap == "index_middle"
+    thumb_at_middle_ring  = closest_gap == "middle_ring"
+    thumb_at_ring_pinky   = closest_gap == "ring_pinky"
+
+    # Fist state: palm facing camera with fingers bent at the knuckle (MCP).
+    # Condition 1 – MCPs are spread more horizontally than vertically, meaning
+    #               the four fingers are side by side, not stacked/overlapping.
+    mcp_x_span = abs(x5 - x17)
+    mcp_y_span = abs(landmarks[5].y - landmarks[17].y)
+    mcps_side_by_side = mcp_x_span > mcp_y_span
+
+    # Condition 2 – Each fingertip is not significantly above its own MCP.
+    # When extended upward, tip.y << mcp.y (tip is much higher = smaller y).
+    # When bent toward camera, tip.y ≈ mcp.y or slightly larger.
+    # Allow a small margin so a slight upward cant still passes.
+    bend_margin = 0.1 * hand_size
+    tip_mcp_pairs = [(8, 5), (12, 9), (16, 13), (20, 17)]
+    tips_bent_at_knuckle = all(
+        landmarks[t].y >= landmarks[m].y - bend_margin
+        for t, m in tip_mcp_pairs
+    )
+
+    in_fist_state = mcps_side_by_side and tips_bent_at_knuckle
+
+    # X: index hooked — PIP (6) raised above MCP (5), but tip (8) has curled
+    # back so it is NOT significantly above the PIP.
+    index_pip_above_mcp = landmarks[6].y < landmarks[5].y
+    index_tip_at_pip    = landmarks[8].y > landmarks[6].y - 0.05 * hand_size
+    index_hooked = index_pip_above_mcp and index_tip_at_pip
 
     return {
         "extended": extended,
@@ -137,6 +178,10 @@ def hand_features(landmarks):
         "thumb_at_index_middle": thumb_at_index_middle,
         "thumb_at_middle_ring": thumb_at_middle_ring,
         "thumb_at_ring_pinky": thumb_at_ring_pinky,
+        "in_fist_state": in_fist_state,
+        "hand_size": hand_size,
+        "index_middle_crossed": index_middle_crossed,
+        "index_hooked": index_hooked,
     }
 
 
@@ -147,7 +192,8 @@ def detect_asl(features, hand_label):
     hand_angle = features["hand_angle"]
     spread = features["index_middle_spread"]
 
-    fist_pointing_up = -120 < hand_angle < -45
+    fist_pointing_up   = -120 < hand_angle < -45
+    fist_pointing_down =   45 < hand_angle < 120
 
     # A: fist up, thumb pointing up alongside fist (not fully extended outward)
     if thumb and not index and not middle and not ring and not pinky:
@@ -163,51 +209,64 @@ def detect_asl(features, hand_label):
         if fist_pointing_up:
             return "B"
 
-    # C: fist up, fingers curled sideways (index angle near horizontal, not up),
-    # bunched together, with thumb forming the open gap of the C
-    finger_curled_sideways = not (-120 < features["index_finger_angle"] < -45)
-    if (fist_pointing_up
+    # C: all 4 fingers extended and curled sideways, bunched together,
+    # thumb forming the open gap. Requires fingers to be extended so it
+    # cannot fire on a closed fist (T/N/M/S/E).
+    finger_curled_sideways = not (-120 < features["index_finger_angle"] < -60) and not (40 < features["index_finger_angle"] < 120)
+    if (index and middle and ring and pinky
+            and fist_pointing_up
             and finger_curled_sideways
             and features["outer_finger_spread"] < 0.6
             and features["thumb_index_gap"] > 0.5):
         return "C"
+
+    # X: index hooked (raised at base, tip curled back to PIP level), others down.
+    # Checked before D because a hooked index also passes the "index extended" test
+    # when the curl is mild. Excluded when in fist state to avoid overlap with S/E.
+    if not thumb and not middle and not ring and not pinky:
+        if fist_pointing_up and features["index_hooked"] and not features["in_fist_state"]:
+            return "X"
 
     # D: only index finger up, all others down
     if not thumb and index and not middle and not ring and not pinky:
         if fist_pointing_up:
             return "D"
 
-    # T: fist, thumb tip between index and middle MCP knuckles
-    if not thumb and not index and not middle and not ring and not pinky:
-        if fist_pointing_up and features["thumb_at_index_middle"]:
-            return "T"
+    # For the closed-fist family (T/N/M/S/E) the thumb angle is the most
+    # reliable discriminator:
+    #   T/N/M  – thumb pokes up between knuckles        → thumb_angle < -45 (pointing up)
+    #   S      – thumb wraps horizontally over front    → -45 ≤ thumb_angle ≤ 45
+    #   E      – thumb tucked below/forward, points down → thumb_angle > 45
+    if (not thumb and not index and not middle and not ring and not pinky
+            and features["in_fist_state"]):
+        thumb_up   = thumb_angle < -45
+        thumb_flat = -45 <= thumb_angle <= 45
+        thumb_down = thumb_angle > 45
 
-    # N: fist, thumb tip between middle and ring MCP knuckles
-    if not thumb and not index and not middle and not ring and not pinky:
-        if fist_pointing_up and features["thumb_at_middle_ring"]:
-            return "N"
+        # Thumb must visibly protrude above the knuckle row for T/N/M.
+        # 15% of hand_size means the tip has to be meaningfully higher, not just flush.
+        protrude_margin = 0.15 * features["hand_size"]
+        thumb_protrudes_above_knuckles = (
+            features["thumb_tip_y"] < features["index_mcp_y"] - protrude_margin
+        )
 
-    # M: fist, thumb tip between ring and pinky MCP knuckles
-    if not thumb and not index and not middle and not ring and not pinky:
-        if fist_pointing_up and features["thumb_at_ring_pinky"]:
-            return "M"
+        if fist_pointing_up:
+            # T: thumb pokes up between index and middle knuckles AND visibly above knuckle row
+            if thumb_up and thumb_protrudes_above_knuckles and features["thumb_at_index_middle"]:
+                return "T"
+            # N/M: same logic but x-position shifted; use same protrusion guard
+            if thumb_up and thumb_protrudes_above_knuckles and features["thumb_at_middle_ring"]:
+                return "N"
+            if thumb_up and thumb_protrudes_above_knuckles and features["thumb_at_ring_pinky"]:
+                return "M"
 
-    # S: fist, thumb wrapped over fingers — tip in the middle section,
-    # below the knuckles but above the curled fingertips.
-    if not thumb and not index and not middle and not ring and not pinky:
-        thumb_in_middle = (features["index_mcp_y"] < features["thumb_tip_y"]
-                           < features["index_tip_y"])
-        if fist_pointing_up and thumb_in_middle:
-            return "S"
+            # S: thumb horizontal, wrapping over front of fingers
+            if thumb_flat:
+                return "S"
 
-    # E: all fingers curled toward the camera (index angle pointing downward,
-    # not sideways as in C/O), thumb tucked just below the fingertips.
-    # Distinguished from M/N/T by the thumb being below — not between — fingers.
-    if not thumb and not index and not middle and not ring and not pinky:
-        fingers_curled_toward_camera = features["index_finger_angle"] > 20
-        thumb_below_fingertips = features["thumb_tip_y"] > features["index_tip_y"]
-        if fist_pointing_up and fingers_curled_toward_camera and thumb_below_fingertips:
-            return "E"
+            # E: thumb pointing downward, tucked under curled fingertips
+            if thumb_down and features["index_finger_angle"] > 20:
+                return "E"
 
     # F: only index finger up, all others down
     if not thumb and not index and middle and ring and pinky:
@@ -222,6 +281,12 @@ def detect_asl(features, hand_label):
         )
         if index_pointing_sideways:
             return "G"
+
+    # Q: like G but index (and thumb) point downward toward the floor.
+    if thumb and index and not middle and not ring and not pinky:
+        index_pointing_down = 45 < features["index_finger_angle"] < 135
+        if index_pointing_down:
+            return "Q"
 
     # H: index and middle extended, pointing sideways in the frame
     if not thumb and index and middle and not ring and not pinky:
@@ -248,6 +313,13 @@ def detect_asl(features, hand_label):
                 and thumb_tip_above_index_base):
             return "K"
 
+    # P: like K but the whole hand points downward (fingers toward the floor).
+    if thumb and index and middle and not ring and not pinky:
+        if (fist_pointing_down
+                and spread >= 0.4
+                and features["thumb_between_index_middle"]):
+            return "P"
+
     # L: index up, thumb extended horizontally, others curled
     if thumb and index and not middle and not ring and not pinky:
         thumb_is_horizontal = (
@@ -262,6 +334,11 @@ def detect_asl(features, hand_label):
             and features["outer_finger_spread"] < 0.6
             and features["thumb_index_gap"] < 0.3):
         return "O"
+
+    # R: index + middle up and crossed over each other, others down
+    if not thumb and index and middle and not ring and not pinky:
+        if fist_pointing_up and features["index_middle_crossed"]:
+            return "R"
 
     # U: index + middle up close together (fingers touching), others down
     if not thumb and index and middle and not ring and not pinky:
@@ -319,7 +396,7 @@ def draw_hand(frame, landmarks, label):
     extended = features["extended"]
     up = [name for name, is_up in zip(FINGER_NAMES, extended) if is_up]
     letter = detect_asl(features, label)
-    text = f"{label}: {sum(extended)} up  {' '.join(up)}  thumb={features['thumb_angle']:.0f} hand={features['hand_angle']:.0f} spread={features['outer_finger_spread']:.2f} idx={features['index_finger_angle']:.0f}"
+    text = f"{label}: {sum(extended)} up  {' '.join(up)}  thumb={features['thumb_angle']:.0f} hand={features['hand_angle']:.0f} spread={features['outer_finger_spread']:.2f} idx={features['index_finger_angle']:.0f} fist={'Y' if features['in_fist_state'] else 'N'}"
 
     # Put the label just above the wrist
     wx, wy = points[0]
